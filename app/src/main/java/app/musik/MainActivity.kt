@@ -292,7 +292,7 @@ class MainActivity : ComponentActivity() {
                 .onSuccess { lyrics ->
                     val raw = lyrics?.synced ?: lyrics?.plain
                     lyricsText.value = raw?.replace(
-                        Regex("""\\[\\d{2}:\\d{2}(?:\\.\\d{2,3})?\\]"""), ""
+                        Regex("""\[\d{2}:\d{2}(?:\.\d{2,3})?\]"""), ""
                     )?.trim().orEmpty()
                     lyricsStatus.value = if (lyricsText.value.isBlank()) {
                         "Lyrics not found for this track."
