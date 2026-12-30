@@ -78,27 +78,51 @@ object OnlineMusicProvider {
 
     private fun parseTrack(renderer: JSONObject): OnlineTrack? {
         val columns = renderer.optJSONArray("flexColumns") ?: return null
-        val title = columns.optJSONObject(0)
-            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
-            ?.optJSONObject("text")
-            ?.optJSONArray("runs")
-            ?.optJSONObject(0)
-            ?.optString("text")
-            ?.takeIf { it.isNotBlank() } ?: return null
 
-        val artist = columns.optJSONObject(1)
-            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
-            ?.optJSONObject("text")
-            ?.optJSONArray("runs")
-            ?.let { runs ->
-                (0 until runs.length()).mapNotNull { runs.optJSONObject(it)?.optString("text") }
-                    .filter { it.isNotBlank() && it != " • " }
-                    .joinToString("")
-            }?.takeIf { it.isNotBlank() } ?: "Unknown artist"
+        fun columnText(index: Int): String? {
+            val text = columns.optJSONObject(index)
+                ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+                ?.optJSONObject("text") ?: return null
+            val runs = text.optJSONArray("runs") ?: return text.optString("simpleText").takeIf { it.isNotBlank() }
+            return (0 until runs.length())
+                .mapNotNull { runs.optJSONObject(it)?.optString("text")?.takeIf(String::isNotBlank) }
+                .joinToString("")
+                .takeIf { it.isNotBlank() }
+        }
 
-        val navigation = renderer.optJSONObject("navigationEndpoint")
-        val videoId = navigation?.optJSONObject("watchEndpoint")?.optString("videoId")
-            ?.takeIf { it.isNotBlank() } ?: return null
+        fun findVideoId(value: Any?): String? = when (value) {
+            is JSONObject -> {
+                value.optJSONObject("watchEndpoint")?.optString("videoId")
+                    ?.takeIf { it.isNotBlank() && it != "null" }
+                    ?: value.optJSONObject("watchEndpoint")
+                        ?.optJSONObject("watchEndpoint")?.optString("videoId")
+                        ?.takeIf { it.isNotBlank() && it != "null" }
+                    ?: value.optJSONObject("playlistItemData")?.optString("videoId")
+                        ?.takeIf { it.isNotBlank() && it != "null" }
+                    ?: run {
+                        val keys = value.keys()
+                        var found: String? = null
+                        while (keys.hasNext() && found == null) {
+                            found = findVideoId(value.opt(keys.next()))
+                        }
+                        found
+                    }
+            }
+            is JSONArray -> {
+                var found: String? = null
+                for (i in 0 until value.length()) {
+                    if (found == null) found = findVideoId(value.opt(i))
+                }
+                found
+            }
+            else -> null
+        }
+
+        val title = columnText(0) ?: return null
+        val artist = columnText(1)
+            ?.replace(Regex("""\\s*[•·]\\s*.*$"""), "")
+            ?.takeIf { it.isNotBlank() } ?: "Unknown artist"
+        val videoId = findVideoId(renderer) ?: return null
         return OnlineTrack(videoId, title, artist)
     }
 
