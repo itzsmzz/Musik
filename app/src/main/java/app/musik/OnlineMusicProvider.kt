@@ -124,8 +124,11 @@ object OnlineMusicProvider {
         StreamResult(direct.getString("url"), direct.optString("mimeType"))
     }
 
-    suspend fun fetchLyrics(track: OnlineTrack): LyricsResult? = withContext(Dispatchers.IO) {
-        val query = URLEncoder.encode("${track.title} ${track.artist}", "UTF-8")
+    suspend fun fetchLyrics(track: OnlineTrack): LyricsResult? =
+        fetchLyrics(track.title, track.artist)
+
+    suspend fun fetchLyrics(title: String, artist: String): LyricsResult? = withContext(Dispatchers.IO) {
+        val query = URLEncoder.encode("$title $artist", "UTF-8")
         val request = Request.Builder()
             .url("https://lrclib.net/api/search?q=$query")
             .header("User-Agent", "MusikAndroid/0.4.0 (https://github.com/itzsmzz/Musik)")
@@ -137,8 +140,8 @@ object OnlineMusicProvider {
             val match = (0 until array.length())
                 .mapNotNull { array.optJSONObject(it) }
                 .firstOrNull {
-                    it.optString("trackName").equals(track.title, ignoreCase = true) &&
-                        it.optString("artistName").contains(track.artist, ignoreCase = true)
+                    it.optString("trackName").equals(title, ignoreCase = true) &&
+                        it.optString("artistName").contains(artist, ignoreCase = true)
                 } ?: array.optJSONObject(0) ?: return@withContext null
             LyricsResult(
                 synced = match.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" },
