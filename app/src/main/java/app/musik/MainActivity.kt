@@ -21,11 +21,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.LibraryMusic
@@ -37,6 +40,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
@@ -49,16 +53,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.launch
 
 private data class Track(
     val id: Long,
@@ -72,9 +79,15 @@ class MainActivity : ComponentActivity() {
     private var controller: MediaController? = null
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private val tracks = mutableStateListOf<Track>()
+    private val onlineTracks = mutableStateListOf<OnlineTrack>()
     private var currentTrackId = mutableStateOf<Long?>(null)
+    private var currentOnlineTrack = mutableStateOf<OnlineTrack?>(null)
     private var isPlaying = mutableStateOf(false)
     private var status = mutableStateOf("Connecting to the playback service…")
+    private var searchQuery = mutableStateOf("")
+    private var onlineStatus = mutableStateOf("Search YouTube Music for a track.")
+    private var lyricsText = mutableStateOf("")
+    private var lyricsStatus = mutableStateOf("")
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(playing: Boolean) {
@@ -109,12 +122,21 @@ class MainActivity : ComponentActivity() {
             MusikTheme {
                 MusikHome(
                     tracks = tracks,
+                    onlineTracks = onlineTracks,
                     status = status.value,
+                    onlineStatus = onlineStatus.value,
+                    searchQuery = searchQuery.value,
                     currentTrackId = currentTrackId.value,
+                    currentOnlineTrack = currentOnlineTrack.value,
                     isPlaying = isPlaying.value,
+                    lyricsText = lyricsText.value,
+                    lyricsStatus = lyricsStatus.value,
+                    onQueryChange = { searchQuery.value = it },
+                    onSearch = ::searchOnline,
                     onRequestPermission = ::requestAudioPermission,
                     onRefresh = ::loadTracks,
-                    onPlay = ::playTrack,
+                    onPlayLocal = ::playTrack,
+                    onPlayOnline = ::playOnlineTrack,
                     onTogglePlayback = {
                         controller?.let { player ->
                             if (player.isPlaying) player.pause() else player.play()
@@ -189,6 +211,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun searchOnline() {
+        val query = searchQuery.value.trim()
+        if (query.isEmpty()) {
+            onlineStatus.value = "Enter a song or artist name first."
+            return
+        }
+        onlineStatus.value = "Searching YouTube Music…"
+        onlineTracks.clear()
+        lifecycleScope.launch {
+            runCatching { OnlineMusicProvider.searchSongs(query) }
+                .onSuccess { results ->
+                    onlineTracks.clear()
+                    onlineTracks.addAll(results)
+                    onlineStatus.value = if (results.isEmpty()) "No matching songs found." else "${results.size} results"
+                }
+                .onFailure {
+                    onlineStatus.value = "Search failed: ${it.localizedMessage ?: "check your connection"}"
+                }
+        }
+    }
+
     private fun playTrack(track: Track) {
         val player = controller
         if (player == null) {
@@ -197,17 +240,60 @@ class MainActivity : ComponentActivity() {
         }
 
         currentTrackId.value = track.id
-        val metadata = MediaMetadata.Builder()
-            .setTitle(track.title)
-            .setArtist(track.artist)
-            .build()
-        val item = MediaItem.Builder()
-            .setUri(track.uri)
-            .setMediaMetadata(metadata)
-            .build()
+        currentOnlineTrack.value = null
+        lyricsText.value = ""
+        lyricsStatus.value = ""
+        val metadata = MediaMetadata.Builder().setTitle(track.title).setArtist(track.artist).build()
+        val item = MediaItem.Builder().setUri(track.uri).setMediaMetadata(metadata).build()
         player.setMediaItem(item)
         player.prepare()
         player.play()
+    }
+
+    private fun playOnlineTrack(track: OnlineTrack) {
+        currentOnlineTrack.value = track
+        currentTrackId.value = null
+        lyricsText.value = ""
+        lyricsStatus.value = "Finding lyrics…"
+        onlineStatus.value = "Resolving audio stream…"
+        lifecycleScope.launch {
+            runCatching { OnlineMusicProvider.resolveStream(track.videoId) }
+                .onSuccess { stream ->
+                    val player = controller
+                    if (player == null) {
+                        onlineStatus.value = "Playback service is not connected."
+                        return@onSuccess
+                    }
+                    val metadata = MediaMetadata.Builder()
+                        .setTitle(track.title)
+                        .setArtist(track.artist)
+                        .build()
+                    val item = MediaItem.Builder()
+                        .setUri(Uri.parse(stream.url))
+                        .setMediaMetadata(metadata)
+                        .build()
+                    player.setMediaItem(item)
+                    player.prepare()
+                    player.play()
+                    onlineStatus.value = "Streaming: ${track.title}"
+                }
+                .onFailure {
+                    onlineStatus.value = "Stream unavailable: ${it.localizedMessage ?: "try another result"}"
+                }
+
+            runCatching { OnlineMusicProvider.fetchLyrics(track) }
+                .onSuccess { lyrics ->
+                    val raw = lyrics?.synced ?: lyrics?.plain
+                    lyricsText.value = raw?.replace(
+                        Regex("""\[\d{2}:\d{2}(?:\.\d{2,3})?\]"""), ""
+                    )?.trim().orEmpty()
+                    lyricsStatus.value = if (lyricsText.value.isBlank()) "Lyrics not found for this track." else
+                        if (lyrics?.synced != null) "Synced lyrics available" else "Lyrics"
+                }
+                .onFailure {
+                    lyricsStatus.value = "Lyrics could not be loaded."
+                }
+        }
     }
 
     override fun onDestroy() {
@@ -234,20 +320,29 @@ private fun MusikTheme(content: @Composable () -> Unit) {
 @Composable
 private fun MusikHome(
     tracks: List<Track>,
+    onlineTracks: List<OnlineTrack>,
     status: String,
+    onlineStatus: String,
+    searchQuery: String,
     currentTrackId: Long?,
+    currentOnlineTrack: OnlineTrack?,
     isPlaying: Boolean,
+    lyricsText: String,
+    lyricsStatus: String,
+    onQueryChange: (String) -> Unit,
+    onSearch: () -> Unit,
     onRequestPermission: () -> Unit,
     onRefresh: () -> Unit,
-    onPlay: (Track) -> Unit,
+    onPlayLocal: (Track) -> Unit,
+    onPlayOnline: (OnlineTrack) -> Unit,
     onTogglePlayback: () -> Unit
 ) {
-    val current = tracks.firstOrNull { it.id == currentTrackId }
+    val currentLocal = tracks.firstOrNull { it.id == currentTrackId }
+    val activeTitle = currentOnlineTrack?.title ?: currentLocal?.title
+    val activeArtist = currentOnlineTrack?.artist ?: currentLocal?.artist
 
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF090A0D)) {
-        Column(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 26.dp)
-        ) {
+        Column(modifier = Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 22.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("MUSIK", color = Color.White, fontSize = 29.sp, fontWeight = FontWeight.Black, letterSpacing = 3.sp)
@@ -258,54 +353,97 @@ private fun MusikHome(
                 }
             }
 
-            Spacer(Modifier.height(22.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth().background(Color(0xFF151820), RoundedCornerShape(18.dp)).padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(Icons.Rounded.LibraryMusic, null, tint = Color(0xFFB8C8FF))
-                Column(Modifier.padding(start = 12.dp).weight(1f)) {
-                    Text("Your library", color = Color.White, fontWeight = FontWeight.SemiBold)
-                    Text(status, color = Color(0xFF9298A6), fontSize = 12.sp)
+            Spacer(Modifier.height(14.dp))
+            Text("STREAM ONLINE", color = Color(0xFFB8C8FF), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = onQueryChange,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    placeholder = { Text("Search songs or artists") },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { onSearch() })
+                )
+                IconButton(onClick = onSearch, modifier = Modifier.padding(start = 4.dp)) {
+                    Icon(Icons.Rounded.Search, "Search online", tint = Color(0xFFB8C8FF))
                 }
-                if (tracks.isEmpty()) Icon(Icons.Rounded.Search, null, tint = Color(0xFF9298A6))
             }
+            Text(onlineStatus, color = Color(0xFF9298A6), fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
 
-            Spacer(Modifier.height(20.dp))
-            Text("YOUR SONGS", color = Color(0xFF9298A6), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.8.sp)
-            Spacer(Modifier.height(10.dp))
-
-            if (tracks.isEmpty()) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(Icons.Rounded.Album, null, tint = Color(0xFFB8C8FF), modifier = Modifier.size(52.dp))
-                    Spacer(Modifier.height(12.dp))
-                    Text("Nothing playing yet", color = Color.White, fontWeight = FontWeight.SemiBold)
-                    Text("Scan your device for music files.", color = Color(0xFF9298A6), fontSize = 13.sp)
-                    Spacer(Modifier.height(14.dp))
-                    Button(onClick = onRequestPermission) { Text("Allow audio access") }
+            LazyColumn(
+                modifier = Modifier.weight(1f).padding(top = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (onlineTracks.isNotEmpty()) {
+                    item {
+                        Text("ONLINE RESULTS", color = Color(0xFF9298A6), fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp,
+                            modifier = Modifier.padding(vertical = 8.dp))
+                    }
+                    items(onlineTracks, key = { "online_${it.videoId}" }) { track ->
+                        OnlineTrackRow(track, selected = track.videoId == currentOnlineTrack?.videoId) {
+                            onPlayOnline(track)
+                        }
+                    }
                 }
-            } else {
-                LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    items(tracks, key = { it.id }) { track ->
-                        TrackRow(track, track.id == currentTrackId) { onPlay(track) }
+
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("YOUR LIBRARY", color = Color(0xFF9298A6), fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+                            Text(status, color = Color(0xFF777F8F), fontSize = 11.sp)
+                        }
+                        if (tracks.isEmpty()) {
+                            Button(onClick = onRequestPermission) { Text("Allow access") }
+                        }
+                    }
+                }
+                items(tracks, key = { "local_${it.id}" }) { track ->
+                    TrackRow(track, track.id == currentTrackId) { onPlayLocal(track) }
+                }
+                if (tracks.isEmpty() && onlineTracks.isEmpty()) {
+                    item {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(Icons.Rounded.Album, null, tint = Color(0xFFB8C8FF), modifier = Modifier.size(44.dp))
+                            Text("Search for music or scan your device.", color = Color(0xFF9298A6), fontSize = 13.sp)
+                        }
                     }
                 }
             }
 
-            if (current != null) {
+            if (lyricsStatus.isNotBlank()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().background(Color(0xFF151820), RoundedCornerShape(16.dp))
+                        .padding(12.dp)
+                ) {
+                    Text("LYRICS  ·  $lyricsStatus", color = Color(0xFFB8C8FF), fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                    if (lyricsText.isNotBlank()) {
+                        Text(lyricsText, color = Color.White, fontSize = 12.sp, maxLines = 5,
+                            overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+
+            if (activeTitle != null) {
                 Row(
                     modifier = Modifier.fillMaxWidth().background(Color(0xFF1B202B), RoundedCornerShape(18.dp))
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(Icons.Rounded.Album, null, tint = Color(0xFFB8C8FF), modifier = Modifier.size(34.dp))
                     Column(Modifier.padding(start = 12.dp).weight(1f)) {
-                        Text(current.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(current.artist, color = Color(0xFF9298A6), fontSize = 12.sp, maxLines = 1)
+                        Text(activeTitle, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(activeArtist.orEmpty(), color = Color(0xFF9298A6), fontSize = 12.sp, maxLines = 1)
                     }
                     IconButton(onClick = onTogglePlayback) {
                         Icon(if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
@@ -313,10 +451,29 @@ private fun MusikHome(
                     }
                 }
             }
-            Spacer(Modifier.height(8.dp))
-            Text("MUSIK  •  0.3.0", modifier = Modifier.align(Alignment.CenterHorizontally),
+            Spacer(Modifier.height(6.dp))
+            Text("MUSIK  •  0.4.0", modifier = Modifier.align(Alignment.CenterHorizontally),
                 color = Color(0xFF626977), fontSize = 10.sp)
         }
+    }
+}
+
+@Composable
+private fun OnlineTrackRow(track: OnlineTrack, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .background(if (selected) Color(0xFF20283A) else Color.Transparent, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(42.dp).background(Color(0xFF20283A), RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+            Icon(Icons.Rounded.PlayArrow, null, tint = Color(0xFFB8C8FF))
+        }
+        Column(Modifier.padding(start = 12.dp).weight(1f)) {
+            Text(track.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(track.artist, color = Color(0xFF9298A6), fontSize = 12.sp, maxLines = 1)
+        }
+        Text("PLAY", color = Color(0xFFB8C8FF), fontSize = 10.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -328,10 +485,9 @@ private fun TrackRow(track: Track, selected: Boolean, onClick: () -> Unit) {
             .clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
-            modifier = Modifier.size(42.dp).background(Color(0xFF20283A), RoundedCornerShape(12.dp)),
-            contentAlignment = Alignment.Center
-        ) { Icon(Icons.Rounded.Album, null, tint = Color(0xFFB8C8FF)) }
+        Box(Modifier.size(42.dp).background(Color(0xFF20283A), RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+            Icon(Icons.Rounded.Album, null, tint = Color(0xFFB8C8FF))
+        }
         Column(Modifier.padding(start = 12.dp).weight(1f)) {
             Text(track.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(track.artist, color = Color(0xFF9298A6), fontSize = 12.sp, maxLines = 1)
