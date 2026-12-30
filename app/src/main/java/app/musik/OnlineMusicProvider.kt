@@ -92,7 +92,8 @@ object OnlineMusicProvider {
 
         fun findVideoId(value: Any?): String? = when (value) {
             is JSONObject -> {
-                value.optString("videoId").takeIf { it.isNotBlank() && it != "null" }\n                    ?: value.optJSONObject("watchEndpoint")?.optString("videoId")
+                value.optString("videoId").takeIf { it.isNotBlank() && it != "null" }
+                    ?: value.optJSONObject("watchEndpoint")?.optString("videoId")
                     ?.takeIf { it.isNotBlank() && it != "null" }
                     ?: value.optJSONObject("watchEndpoint")
                         ?.optJSONObject("watchEndpoint")?.optString("videoId")
