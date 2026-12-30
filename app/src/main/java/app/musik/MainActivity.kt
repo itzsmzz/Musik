@@ -62,10 +62,15 @@ import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.PlaybackException
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+
+private data class TimedLyricLine(val timeMs: Long, val text: String)
 
 private data class Track(
     val id: Long,
@@ -87,11 +92,20 @@ class MainActivity : ComponentActivity() {
     private var searchQuery = mutableStateOf("")
     private var onlineStatus = mutableStateOf("Search YouTube Music for a track.")
     private var lyricsText = mutableStateOf("")
+    private var timedLyrics = mutableStateOf<List<TimedLyricLine>>(emptyList())
+    private var currentPositionMs = mutableStateOf(0L)
     private var lyricsStatus = mutableStateOf("")
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(playing: Boolean) {
             isPlaying.value = playing
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            isPlaying.value = false
+            val message = error.localizedMessage ?: error.errorCodeName
+            status.value = "Playback error: $message"
+            onlineStatus.value = "Playback failed. Try another track or retry later."
         }
     }
 
@@ -118,6 +132,13 @@ class MainActivity : ComponentActivity() {
             }
         }, ContextCompat.getMainExecutor(this))
 
+        lifecycleScope.launch {
+            while (isActive) {
+                currentPositionMs.value = controller?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                delay(250)
+            }
+        }
+
         setContent {
             MusikTheme {
                 MusikHome(
@@ -130,6 +151,8 @@ class MainActivity : ComponentActivity() {
                     currentOnlineTrack = currentOnlineTrack.value,
                     isPlaying = isPlaying.value,
                     lyricsText = lyricsText.value,
+                    timedLyrics = timedLyrics.value,
+                    currentPositionMs = currentPositionMs.value,
                     lyricsStatus = lyricsStatus.value,
                     onQueryChange = { searchQuery.value = it },
                     onSearch = ::searchOnline,
@@ -242,6 +265,8 @@ class MainActivity : ComponentActivity() {
         currentTrackId.value = track.id
         currentOnlineTrack.value = null
         lyricsText.value = ""
+        timedLyrics.value = emptyList()
+        currentPositionMs.value = 0L
         lyricsStatus.value = "Finding lyrics…"
         val metadata = MediaMetadata.Builder().setTitle(track.title).setArtist(track.artist).build()
         val item = MediaItem.Builder().setUri(track.uri).setMediaMetadata(metadata).build()
@@ -277,10 +302,12 @@ class MainActivity : ComponentActivity() {
                     player.setMediaItem(item)
                     player.prepare()
                     player.play()
+                    status.value = "Playing online: ${track.title}"
                     onlineStatus.value = "Streaming: ${track.title}"
                 }
                 .onFailure {
                     onlineStatus.value = "Stream unavailable: ${it.localizedMessage ?: "try another result"}"
+                    lyricsStatus.value = if (lyricsText.value.isBlank()) "Lyrics are available when a match is found." else lyricsStatus.value
                 }
         }
         loadLyrics(track.title, track.artist)
@@ -290,14 +317,16 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             runCatching { OnlineMusicProvider.fetchLyrics(title, artist) }
                 .onSuccess { lyrics ->
-                    val raw = lyrics?.synced ?: lyrics?.plain
-                    lyricsText.value = raw?.replace(
-                        Regex("""\[\d{2}:\d{2}(?:\.\d{2,3})?\]"""), ""
-                    )?.trim().orEmpty()
-                    lyricsStatus.value = if (lyricsText.value.isBlank()) {
-                        "Lyrics not found for this track."
-                    } else {
-                        "Lyrics available"
+                    val synced = lyrics?.synced.orEmpty()
+                    timedLyrics.value = parseTimedLyrics(synced)
+                    val raw = lyrics?.plain ?: synced
+                    lyricsText.value = raw.replace(
+                        Regex("""\[\d{2}:\d{2}(?:[.:]\d{2,3})?\]"""), ""
+                    ).trim()
+                    lyricsStatus.value = when {
+                        timedLyrics.value.isNotEmpty() -> "Live synced lyrics"
+                        lyricsText.value.isNotBlank() -> "Lyrics available · no timestamps"
+                        else -> "Lyrics not found for this track."
                     }
                 }
                 .onFailure {
@@ -338,6 +367,8 @@ private fun MusikHome(
     currentOnlineTrack: OnlineTrack?,
     isPlaying: Boolean,
     lyricsText: String,
+    timedLyrics: List<TimedLyricLine>,
+    currentPositionMs: Long,
     lyricsStatus: String,
     onQueryChange: (String) -> Unit,
     onSearch: () -> Unit,
@@ -436,7 +467,21 @@ private fun MusikHome(
                 ) {
                     Text("LYRICS  ·  $lyricsStatus", color = Color(0xFFB8C8FF), fontSize = 10.sp,
                         fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-                    if (lyricsText.isNotBlank()) {
+                    if (timedLyrics.isNotEmpty()) {
+                        val activeIndex = timedLyrics.indexOfLast { it.timeMs <= currentPositionMs }
+                            .coerceAtLeast(0)
+                        timedLyrics.drop(activeIndex).take(4).forEachIndexed { index, line ->
+                            Text(
+                                line.text,
+                                color = if (index == 0) Color.White else Color(0xFF9298A6),
+                                fontSize = if (index == 0) 15.sp else 12.sp,
+                                fontWeight = if (index == 0) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 6.dp)
+                            )
+                        }
+                    } else if (lyricsText.isNotBlank()) {
                         Text(lyricsText, color = Color.White, fontSize = 12.sp, maxLines = 5,
                             overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
                     }
@@ -504,6 +549,26 @@ private fun TrackRow(track: Track, selected: Boolean, onClick: () -> Unit) {
         }
         Text(formatDuration(track.durationMs), color = Color(0xFF777F8F), fontSize = 11.sp)
     }
+}
+
+private fun parseTimedLyrics(lrc: String): List<TimedLyricLine> {
+    val timestamp = Regex("""\[(\d{2}):(\d{2})(?:[.:](\d{2,3}))?\]""")
+    return lrc.lineSequence().flatMap { line ->
+        val matches = timestamp.findAll(line).toList()
+        val text = timestamp.replace(line, "").trim()
+        if (text.isBlank()) emptyList()
+        else matches.map { match ->
+            val minutes = match.groupValues[1].toLong()
+            val seconds = match.groupValues[2].toLong()
+            val fraction = match.groupValues[3]
+            val millis = when (fraction.length) {
+                2 -> fraction.toLong() * 10L
+                3 -> fraction.toLong()
+                else -> 0L
+            }
+            TimedLyricLine((minutes * 60L + seconds) * 1000L + millis, text)
+        }
+    }.sortedBy { it.timeMs }.toList()
 }
 
 private fun formatDuration(durationMs: Long): String {
