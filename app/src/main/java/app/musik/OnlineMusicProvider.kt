@@ -142,7 +142,7 @@ object OnlineMusicProvider {
                 .firstOrNull {
                     it.optString("trackName").equals(title, ignoreCase = true) &&
                         it.optString("artistName").contains(artist, ignoreCase = true)
-                } ?: array.optJSONObject(0) ?: return@withContext null
+                } ?: return@withContext null
             LyricsResult(
                 synced = match.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" },
                 plain = match.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
