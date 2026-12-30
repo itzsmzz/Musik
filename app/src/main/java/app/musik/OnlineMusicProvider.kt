@@ -92,7 +92,7 @@ object OnlineMusicProvider {
 
         fun findVideoId(value: Any?): String? = when (value) {
             is JSONObject -> {
-                value.optJSONObject("watchEndpoint")?.optString("videoId")
+                value.optString("videoId").takeIf { it.isNotBlank() && it != "null" }\n                    ?: value.optJSONObject("watchEndpoint")?.optString("videoId")
                     ?.takeIf { it.isNotBlank() && it != "null" }
                     ?: value.optJSONObject("watchEndpoint")
                         ?.optJSONObject("watchEndpoint")?.optString("videoId")
@@ -120,7 +120,7 @@ object OnlineMusicProvider {
 
         val title = columnText(0) ?: return null
         val artist = columnText(1)
-            ?.replace(Regex("""\\s*[•·]\\s*.*$"""), "")
+            ?.replace(Regex("""\s*[•·]\s*.*$"""), "")
             ?.takeIf { it.isNotBlank() } ?: "Unknown artist"
         val videoId = findVideoId(renderer) ?: return null
         return OnlineTrack(videoId, title, artist)
