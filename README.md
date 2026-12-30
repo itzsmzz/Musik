@@ -2,6 +2,14 @@
 
 An Android music player built with Kotlin, Jetpack Compose, and AndroidX Media3.
 
+
+## v0.5.0
+
+- Added timestamp-aware LRC parsing and a live lyrics view that follows playback position.
+- The lyrics panel shows the current line and upcoming lines; plain lyrics remain supported as a fallback.
+- Added clearer playback-error feedback in the app.
+- Playback position is sampled while the activity is alive; background playback remains owned by the Media3 service.
+
 ## Current implementation
 
 - Scans the device's local audio library through MediaStore.
