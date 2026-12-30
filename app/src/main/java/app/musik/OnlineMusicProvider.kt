@@ -1,0 +1,148 @@
+package app.musik
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+data class OnlineTrack(
+    val videoId: String,
+    val title: String,
+    val artist: String
+)
+
+data class StreamResult(val url: String, val mimeType: String)
+
+data class LyricsResult(val synced: String?, val plain: String?)
+
+object OnlineMusicProvider {
+    private const val API_KEY = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30"
+    private const val BASE = "https://music.youtube.com/youtubei/v1"
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(25, TimeUnit.SECONDS)
+        .build()
+
+    private fun context(): JSONObject = JSONObject().put(
+        "client",
+        JSONObject()
+            .put("clientName", "WEB_REMIX")
+            .put("clientVersion", "1.20251201.01.00")
+            .put("hl", "en")
+            .put("gl", "IN")
+    )
+
+    private fun postJson(url: String, body: JSONObject): JSONObject {
+        val request = Request.Builder()
+            .url(url)
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://music.youtube.com")
+            .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        http.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) error("Music service returned HTTP ${response.code}")
+            return JSONObject(response.body?.string() ?: error("Empty response"))
+        }
+    }
+
+    suspend fun searchSongs(query: String): List<OnlineTrack> = withContext(Dispatchers.IO) {
+        require(query.isNotBlank()) { "Enter a song or artist name." }
+        val body = JSONObject()
+            .put("context", context())
+            .put("query", query)
+            .put("params", "EgWKAQIIAWoOEAMQBBAJEAoQBRAQEBU%3D")
+        val response = postJson("$BASE/search?key=$API_KEY", body)
+        val results = mutableListOf<OnlineTrack>()
+        collectRenderers(response, results)
+        results.distinctBy { it.videoId }.take(25)
+    }
+
+    private fun collectRenderers(value: Any?, output: MutableList<OnlineTrack>) {
+        when (value) {
+            is JSONObject -> {
+                val renderer = value.optJSONObject("musicResponsiveListItemRenderer")
+                if (renderer != null) parseTrack(renderer)?.let(output::add)
+                val keys = value.keys()
+                while (keys.hasNext()) collectRenderers(value.opt(keys.next()), output)
+            }
+            is JSONArray -> for (index in 0 until value.length()) collectRenderers(value.opt(index), output)
+        }
+    }
+
+    private fun parseTrack(renderer: JSONObject): OnlineTrack? {
+        val columns = renderer.optJSONArray("flexColumns") ?: return null
+        val title = columns.optJSONObject(0)
+            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?.optJSONObject("text")
+            ?.optJSONArray("runs")
+            ?.optJSONObject(0)
+            ?.optString("text")
+            ?.takeIf { it.isNotBlank() } ?: return null
+
+        val artist = columns.optJSONObject(1)
+            ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?.optJSONObject("text")
+            ?.optJSONArray("runs")
+            ?.let { runs ->
+                (0 until runs.length()).mapNotNull { runs.optJSONObject(it)?.optString("text") }
+                    .filter { it.isNotBlank() && it != " • " }
+                    .joinToString("")
+            }?.takeIf { it.isNotBlank() } ?: "Unknown artist"
+
+        val navigation = renderer.optJSONObject("navigationEndpoint")
+        val videoId = navigation?.optJSONObject("watchEndpoint")?.optString("videoId")
+            ?.takeIf { it.isNotBlank() } ?: return null
+        return OnlineTrack(videoId, title, artist)
+    }
+
+    suspend fun resolveStream(videoId: String): StreamResult = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+            .put("context", context())
+            .put("videoId", videoId)
+            .put("contentCheckOk", true)
+            .put("racyCheckOk", true)
+        val response = postJson("$BASE/player?key=$API_KEY", body)
+        val status = response.optJSONObject("playabilityStatus")
+        if (status?.optString("status") != "OK") {
+            error(status?.optString("reason")?.takeIf { it.isNotBlank() }
+                ?: "This track cannot be played right now.")
+        }
+        val formats = response.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
+            ?: error("No audio streams were returned.")
+        val candidates = (0 until formats.length()).mapNotNull { formats.optJSONObject(it) }
+            .filter { it.optString("mimeType").startsWith("audio/") }
+            .sortedByDescending { it.optLong("bitrate", 0L) }
+        val direct = candidates.firstOrNull { it.optString("url").startsWith("https://") }
+            ?: error("The service returned a protected stream URL that this build cannot resolve.")
+        StreamResult(direct.getString("url"), direct.optString("mimeType"))
+    }
+
+    suspend fun fetchLyrics(track: OnlineTrack): LyricsResult? = withContext(Dispatchers.IO) {
+        val query = URLEncoder.encode("${track.title} ${track.artist}", "UTF-8")
+        val request = Request.Builder()
+            .url("https://lrclib.net/api/search?q=$query")
+            .header("User-Agent", "MusikAndroid/0.4.0 (https://github.com/itzsmzz/Musik)")
+            .get()
+            .build()
+        http.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return@withContext null
+            val array = JSONArray(response.body?.string() ?: "[]")
+            val match = (0 until array.length())
+                .mapNotNull { array.optJSONObject(it) }
+                .firstOrNull {
+                    it.optString("trackName").equals(track.title, ignoreCase = true) &&
+                        it.optString("artistName").contains(track.artist, ignoreCase = true)
+                } ?: array.optJSONObject(0) ?: return@withContext null
+            LyricsResult(
+                synced = match.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" },
+                plain = match.optString("plainLyrics").takeIf { it.isNotBlank() && it != "null" }
+            )
+        }
+    }
+}
