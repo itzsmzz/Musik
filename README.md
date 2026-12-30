@@ -8,7 +8,7 @@ An Android music player built with Kotlin, Jetpack Compose, and AndroidX Media3.
 - Plays local audio with Media3 ExoPlayer.
 - Background playback through a Media3 `MediaSessionService`, with Android system media controls.
 - Searches YouTube Music for tracks and resolves playable direct audio URLs when the service provides them.
-- Fetches plain or LRC-format lyrics from LRCLIB.
+- Fetches plain or LRC-format lyrics from LRCLIB for local and streamed tracks.
 - Dark Material 3 interface and a GitHub Actions debug-build workflow.
 
 ## Important streaming limitations
