@@ -242,12 +242,13 @@ class MainActivity : ComponentActivity() {
         currentTrackId.value = track.id
         currentOnlineTrack.value = null
         lyricsText.value = ""
-        lyricsStatus.value = ""
+        lyricsStatus.value = "Finding lyrics…"
         val metadata = MediaMetadata.Builder().setTitle(track.title).setArtist(track.artist).build()
         val item = MediaItem.Builder().setUri(track.uri).setMediaMetadata(metadata).build()
         player.setMediaItem(item)
         player.prepare()
         player.play()
+        loadLyrics(track.title, track.artist)
     }
 
     private fun playOnlineTrack(track: OnlineTrack) {
@@ -256,6 +257,7 @@ class MainActivity : ComponentActivity() {
         lyricsText.value = ""
         lyricsStatus.value = "Finding lyrics…"
         onlineStatus.value = "Resolving audio stream…"
+
         lifecycleScope.launch {
             runCatching { OnlineMusicProvider.resolveStream(track.videoId) }
                 .onSuccess { stream ->
@@ -280,15 +282,23 @@ class MainActivity : ComponentActivity() {
                 .onFailure {
                     onlineStatus.value = "Stream unavailable: ${it.localizedMessage ?: "try another result"}"
                 }
+        }
+        loadLyrics(track.title, track.artist)
+    }
 
-            runCatching { OnlineMusicProvider.fetchLyrics(track) }
+    private fun loadLyrics(title: String, artist: String) {
+        lifecycleScope.launch {
+            runCatching { OnlineMusicProvider.fetchLyrics(title, artist) }
                 .onSuccess { lyrics ->
                     val raw = lyrics?.synced ?: lyrics?.plain
                     lyricsText.value = raw?.replace(
-                        Regex("""\[\d{2}:\d{2}(?:\.\d{2,3})?\]"""), ""
+                        Regex("""\\[\\d{2}:\\d{2}(?:\\.\\d{2,3})?\\]"""), ""
                     )?.trim().orEmpty()
-                    lyricsStatus.value = if (lyricsText.value.isBlank()) "Lyrics not found for this track." else
-                        if (lyrics?.synced != null) "Synced lyrics available" else "Lyrics"
+                    lyricsStatus.value = if (lyricsText.value.isBlank()) {
+                        "Lyrics not found for this track."
+                    } else {
+                        "Lyrics available"
+                    }
                 }
                 .onFailure {
                     lyricsStatus.value = "Lyrics could not be loaded."
