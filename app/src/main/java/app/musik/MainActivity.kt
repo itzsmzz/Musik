@@ -1,6 +1,7 @@
 package app.musik
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.ContentUris
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -24,7 +25,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Album
@@ -54,7 +54,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
-import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 
 private data class Track(
     val id: Long,
@@ -65,27 +69,41 @@ private data class Track(
 )
 
 class MainActivity : ComponentActivity() {
-    private lateinit var player: ExoPlayer
+    private var controller: MediaController? = null
+    private var controllerFuture: ListenableFuture<MediaController>? = null
     private val tracks = mutableStateListOf<Track>()
-    private var permissionGranted = mutableStateOf(false)
     private var currentTrackId = mutableStateOf<Long?>(null)
     private var isPlaying = mutableStateOf(false)
-    private var status = mutableStateOf("Allow audio access to scan your library.")
+    private var status = mutableStateOf("Connecting to the playback service…")
+
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(playing: Boolean) {
+            isPlaying.value = playing
+        }
+    }
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            permissionGranted.value = granted
-            if (granted) loadTracks() else status.value = "Audio permission was not granted."
+            if (granted) loadTracks()
+            else status.value = "Audio permission was not granted."
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        player = ExoPlayer.Builder(this).build()
-        player.addListener(object : androidx.media3.common.Player.Listener {
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying.value = playing
+
+        val token = SessionToken(this, ComponentName(this, MusikPlaybackService::class.java))
+        controllerFuture = MediaController.Builder(this, token).buildAsync()
+        controllerFuture?.addListener({
+            runCatching { controllerFuture?.get() }.onSuccess { connected ->
+                if (connected != null) {
+                    controller = connected
+                    connected.addListener(playerListener)
+                    status.value = if (tracks.isEmpty()) "Playback ready. Scan your music library." else status.value
+                }
+            }.onFailure {
+                status.value = "Playback service unavailable: ${it.localizedMessage ?: "unknown error"}"
             }
-        })
+        }, ContextCompat.getMainExecutor(this))
 
         setContent {
             MusikTheme {
@@ -98,18 +116,15 @@ class MainActivity : ComponentActivity() {
                     onRefresh = ::loadTracks,
                     onPlay = ::playTrack,
                     onTogglePlayback = {
-                        if (player.isPlaying) player.pause() else player.play()
+                        controller?.let { player ->
+                            if (player.isPlaying) player.pause() else player.play()
+                        } ?: run { status.value = "Playback is still connecting. Try again in a moment." }
                     }
                 )
             }
         }
 
-        if (hasAudioPermission()) {
-            permissionGranted.value = true
-            loadTracks()
-        } else {
-            requestAudioPermission()
-        }
+        if (hasAudioPermission()) loadTracks() else requestAudioPermission()
     }
 
     private fun requiredAudioPermission(): String =
@@ -122,10 +137,7 @@ class MainActivity : ComponentActivity() {
 
     private fun requestAudioPermission() {
         if (!hasAudioPermission()) permissionLauncher.launch(requiredAudioPermission())
-        else {
-            permissionGranted.value = true
-            loadTracks()
-        }
+        else loadTracks()
     }
 
     private fun loadTracks() {
@@ -178,14 +190,30 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun playTrack(track: Track) {
+        val player = controller
+        if (player == null) {
+            status.value = "Playback is still connecting. Try again in a moment."
+            return
+        }
+
         currentTrackId.value = track.id
-        player.setMediaItem(MediaItem.fromUri(track.uri))
+        val metadata = MediaMetadata.Builder()
+            .setTitle(track.title)
+            .setArtist(track.artist)
+            .build()
+        val item = MediaItem.Builder()
+            .setUri(track.uri)
+            .setMediaMetadata(metadata)
+            .build()
+        player.setMediaItem(item)
         player.prepare()
         player.play()
     }
 
     override fun onDestroy() {
-        player.release()
+        controller?.removeListener(playerListener)
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controller = null
         super.onDestroy()
     }
 }
@@ -216,24 +244,13 @@ private fun MusikHome(
 ) {
     val current = tracks.firstOrNull { it.id == currentTrackId }
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = Color(0xFF090A0D)
-    ) {
+    Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF090A0D)) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 26.dp)
+            modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 26.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "MUSIK",
-                        color = Color.White,
-                        fontSize = 29.sp,
-                        fontWeight = FontWeight.Black,
-                        letterSpacing = 3.sp
-                    )
+                    Text("MUSIK", color = Color.White, fontSize = 29.sp, fontWeight = FontWeight.Black, letterSpacing = 3.sp)
                     Text("Your sound. Your space.", color = Color(0xFF9298A6), fontSize = 13.sp)
                 }
                 IconButton(onClick = onRefresh) {
@@ -243,10 +260,7 @@ private fun MusikHome(
 
             Spacer(Modifier.height(22.dp))
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color(0xFF151820), RoundedCornerShape(18.dp))
-                    .padding(16.dp),
+                modifier = Modifier.fillMaxWidth().background(Color(0xFF151820), RoundedCornerShape(18.dp)).padding(16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(Icons.Rounded.LibraryMusic, null, tint = Color(0xFFB8C8FF))
@@ -254,19 +268,11 @@ private fun MusikHome(
                     Text("Your library", color = Color.White, fontWeight = FontWeight.SemiBold)
                     Text(status, color = Color(0xFF9298A6), fontSize = 12.sp)
                 }
-                if (tracks.isEmpty()) {
-                    Icon(Icons.Rounded.Search, null, tint = Color(0xFF9298A6))
-                }
+                if (tracks.isEmpty()) Icon(Icons.Rounded.Search, null, tint = Color(0xFF9298A6))
             }
 
             Spacer(Modifier.height(20.dp))
-            Text(
-                "YOUR SONGS",
-                color = Color(0xFF9298A6),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.8.sp
-            )
+            Text("YOUR SONGS", color = Color(0xFF9298A6), fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.8.sp)
             Spacer(Modifier.height(10.dp))
 
             if (tracks.isEmpty()) {
@@ -285,20 +291,14 @@ private fun MusikHome(
             } else {
                 LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     items(tracks, key = { it.id }) { track ->
-                        TrackRow(
-                            track = track,
-                            selected = track.id == currentTrackId,
-                            onClick = { onPlay(track) }
-                        )
+                        TrackRow(track, track.id == currentTrackId) { onPlay(track) }
                     }
                 }
             }
 
             if (current != null) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color(0xFF1B202B), RoundedCornerShape(18.dp))
+                    modifier = Modifier.fillMaxWidth().background(Color(0xFF1B202B), RoundedCornerShape(18.dp))
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -308,21 +308,14 @@ private fun MusikHome(
                         Text(current.artist, color = Color(0xFF9298A6), fontSize = 12.sp, maxLines = 1)
                     }
                     IconButton(onClick = onTogglePlayback) {
-                        Icon(
-                            if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Play",
-                            tint = Color.White
-                        )
+                        Icon(if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPlaying) "Pause" else "Play", tint = Color.White)
                     }
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Text(
-                "MUSIK  •  0.2.0",
-                modifier = Modifier.align(Alignment.CenterHorizontally),
-                color = Color(0xFF626977),
-                fontSize = 10.sp
-            )
+            Text("MUSIK  •  0.3.0", modifier = Modifier.align(Alignment.CenterHorizontally),
+                color = Color(0xFF626977), fontSize = 10.sp)
         }
     }
 }
@@ -330,33 +323,20 @@ private fun MusikHome(
 @Composable
 private fun TrackRow(track: Track, selected: Boolean, onClick: () -> Unit) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(
-                if (selected) Color(0xFF20283A) else Color.Transparent,
-                RoundedCornerShape(14.dp)
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 11.dp),
+        modifier = Modifier.fillMaxWidth()
+            .background(if (selected) Color(0xFF20283A) else Color.Transparent, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
-            modifier = Modifier
-                .size(42.dp)
-                .background(Color(0xFF20283A), RoundedCornerShape(12.dp)),
+            modifier = Modifier.size(42.dp).background(Color(0xFF20283A), RoundedCornerShape(12.dp)),
             contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Rounded.Album, null, tint = Color(0xFFB8C8FF))
-        }
+        ) { Icon(Icons.Rounded.Album, null, tint = Color(0xFFB8C8FF)) }
         Column(Modifier.padding(start = 12.dp).weight(1f)) {
             Text(track.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(track.artist, color = Color(0xFF9298A6), fontSize = 12.sp, maxLines = 1)
         }
-        Text(
-            formatDuration(track.durationMs),
-            color = Color(0xFF777F8F),
-            fontSize = 11.sp
-        )
+        Text(formatDuration(track.durationMs), color = Color(0xFF777F8F), fontSize = 11.sp)
     }
 }
 
